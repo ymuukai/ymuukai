@@ -1,124 +1,257 @@
-import os,json,urllib.request,math
-from datetime import date,timedelta
-from PIL import Image,ImageDraw,ImageFont,ImageFilter,ImageOps
+import json
+import math
+import os
+from datetime import date, timedelta
+from functools import lru_cache
+from urllib.request import Request, urlopen
 
-STYLE='cat'
-W,H=1080,382
-
-def font(n):
-    return ImageFont.truetype("DejaVuSansMono.ttf",n)
-    
-    
-def board(total,end,counts):
-    im=Image.new('L',(W,H),4)
-    d=ImageDraw.Draw(im)
-    
-    for x,label,val in [(35,'CONTRIBUTIONS',total),(410,'ACTIVE DAYS',sum(v>0 for v in counts.values())),(766,'PAST 12 MONTHS',end.isoformat())]:
-        d.text((x,328),str(val),font=font(25 if x!=766 else 18),fill=235,anchor='lm')
-        d.text((x,356),label,font=font(15),fill=154,anchor='lm')
-        
-    for x in (365,718):d.line((x,315,x,362),46)
-    first=min(counts)
-    left=first-timedelta(days=(first.weekday()+1)%7)
-    cols=(end-left).days//7+1
-    step=19 if cols<=53 else 18
-    start=(W-cols*step)//2+2
-    
-    for day,n in counts.items():
-        col,row=divmod((day-left).days,7)
-        x,y=start+step*col,123+row*19
-        c=35 if not n else 135+round(115*math.sqrt(n/max(counts.values())))
-        d.rounded_rectangle((x,y,x+14,y+14),3,fill=c)
-        
-        if day.day<=7 and row==0 and col<cols-1:
-            d.text((x,262),day.strftime('%b'),font=font(14),fill=146)
-    return im
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 
-def cat(t):
-    # 3 px per sprite pixel
-    pic=Image.new('L',(56,28),0)
-    d=ImageDraw.Draw(pic)
-    
-sleep=.43<t<.65
-    sit=.39<t<.69
-    walk=round(80*t)%4
-    rise=0 if sit else walk%2
-    
-    if sit:
-        d.ellipse((13,11,34,24),255)
-        d.rectangle((15,18,35,24),255)
-        d.line([(19,22),(11,23),(6,21),(5,18+round(2*math.sin(12*t*math.pi)))],255,4)
-        hx,hy=22,10 if sleep else 5
-    else:
-        d.rounded_rectangle((13,12-rise,36,21-rise),4,255)
-        
-        for pos,offset in [(17,0),(21,2),(30,2),(34,0)]:
-            dx=[-3,0,3,0][(walk+offset)%4]
-            dy=2 if (walk+offset)%4==3 else 0
-            d.line((pos,18,pos+dx,24-dy),255,3)
-            d.line((pos+dx,24-dy,pos+dx+2,24-dy),255,2)
-        a=round(2*math.sin(12*math.pi*t))
-        d.line([(16,16),(10,14),(7,8),(4+a,6),(2+a,8)],255,3)
-        hx,hy=26,5-rise
-    x,y=hx,hy
-    d.rounded_rectangle((x,y+3,x+15,y+14),4,255)
-    
-    for k in (0,10):
-        d.polygon([(x+k,y+6),(x+k,y),(x+k+3,y+2),(x+k+5,y+5)] if not k else [(x+10,y+5),(x+15,y),(x+15,y+6)],255)
-    mask=pic.filter(ImageFilter.MaxFilter(3))
-    out=Image.new('L',pic.size,206)
-    out.paste(6,mask=pic)
-    d=ImageDraw.Draw(out)
-    
-    for k in (4,11):
-        if sleep:d.line((x+k-1,y+9,x+k+1,y+9),245)
-        else:d.rectangle((x+k,y+7,x+k+1,y+9),255)
-    d.point((x+8,y+11),226)
-    
-    if sleep:
-        for i in range(2):
-            u,v=40+i*7,8-i*5+round(math.sin(t*math.pi*24))
-            for layer in (out,mask):ImageDraw.Draw(layer).line([(u,v),(u+3,v),(u,v+3),(u+3,v+3)],255)
-    return [q.resize((168,84),Image.Resampling.NEAREST) for q in (out,mask)]
-    
-    
-def animate(board):
-    if STYLE=='chains':
-        tile=Image.open('link.png').convert('RGBA')
-        strip=Image.new('RGBA',(1596,34))
-        for x in range(0,1596,84):strip.paste(tile,(x,0))
-        
-        def band(slope,cy):
-            a=math.atan(slope);c,s=math.cos(a),math.sin(a)
-            return c,s,cy
-        bands=[band(.025,72),band(-.009,295),band(-.77,28-465*.77),band(-.77,272+464*.77)]
-    frames=[]
-    N=120 if STYLE=='cat' else 48
-    for i in range(N):
-        t=i/N
-        f=board.copy()
-        if STYLE=='cat':
-            p,m=cat(t)
-            x=round(-156+816*min(1,t/.39)+450*max(0,(t-.69)/.31))
-            jump=sum(38*math.sin(math.pi*(t-a)/.10) for a in [.13,.29,.74] if a<t<a+.1)
-            f.paste(p,(x,44-round(jump)),m)
+CANVAS_SIZE = (1080, 382)
+SPRITE_SIZE = (56, 28)
+PIXEL_SCALE = 3
+FRAME_COUNT = 120
+FRAME_DURATION_MS = 80
+
+SIT_START = 0.39
+SIT_END = 0.69
+SLEEP_START = 0.43
+SLEEP_END = 0.65
+JUMP_STARTS = (0.13, 0.29, 0.74)
+JUMP_DURATION = 0.10
+JUMP_HEIGHT = 38
+
+CALENDAR_QUERY = """
+query Calendar($login: String!) {
+  user(login: $login) {
+    contributionsCollection {
+      contributionCalendar {
+        totalContributions
+        weeks {
+          contributionDays {
+            date
+            contributionCount
+          }
+        }
+      }
+    }
+  }
+}
+"""
+
+
+def fetch_calendar(login: str, token: str) -> tuple[int, dict[date, int]]:
+    payload = {"query": CALENDAR_QUERY, "variables": {"login": login}}
+    request = Request(
+        "https://api.github.com/graphql",
+        data=json.dumps(payload).encode(),
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+        },
+    )
+    with urlopen(request, timeout=30) as response:
+        result = json.load(response)
+
+    if result.get("errors"):
+        raise RuntimeError(result["errors"])
+
+    user = result["data"]["user"]
+    if not user:
+        raise ValueError(f"GitHub user not found: {login}")
+
+    calendar = user["contributionsCollection"]["contributionCalendar"]
+    counts = {}
+    for week in calendar["weeks"]:
+        for day in week["contributionDays"]:
+            counts[date.fromisoformat(day["date"])] = day["contributionCount"]
+
+    if not counts:
+        raise ValueError("GitHub returned an empty calendar")
+
+    return calendar["totalContributions"], counts
+
+
+@lru_cache(maxsize=8)
+def font(size: int) -> ImageFont.FreeTypeFont:
+    return ImageFont.truetype("DejaVuSansMono.ttf", size)
+
+
+def draw_statistics(draw, total, active_days, end_date):
+    fields = (
+        (35, "CONTRIBUTIONS", total, 25),
+        (410, "ACTIVE DAYS", active_days, 25),
+        (766, "PAST 12 MONTHS", end_date.isoformat(), 18),
+    )
+    for x, label, value, size in fields:
+        draw.text((x, 328), str(value), font=font(size), fill=235, anchor="lm")
+        draw.text((x, 356), label, font=font(15), fill=154, anchor="lm")
+
+    for x in (365, 718):
+        draw.line((x, 315, x, 362), fill=46)
+
+
+def cell_brightness(count: int, peak: int) -> int:
+    if count == 0:
+        return 35
+    return 135 + round(115 * math.sqrt(count / peak))
+
+
+def draw_calendar(draw, counts, end_date):
+    first_day = min(counts)
+    first_sunday = first_day - timedelta(days=(first_day.weekday() + 1) % 7)
+    weeks = (end_date - first_sunday).days // 7 + 1
+    column_width = 19 if weeks <= 53 else 18
+    left = (CANVAS_SIZE[0] - weeks * column_width) // 2 + 2
+    peak = max(counts.values())
+
+    for day, count in counts.items():
+        column, row = divmod((day - first_sunday).days, 7)
+        x = left + column * column_width
+        y = 123 + row * 19
+        shade = cell_brightness(count, peak)
+        draw.rounded_rectangle((x, y, x + 14, y + 14), radius=3, fill=shade)
+
+        first_sunday_of_month = row == 0 and day.day <= 7
+        if first_sunday_of_month and column < weeks - 1:
+            draw.text((x, 262), day.strftime("%b"), font=font(14), fill=146)
+
+
+def build_background(total: int, counts: dict[date, int]) -> Image.Image:
+    background = Image.new("L", CANVAS_SIZE, 4)
+    draw = ImageDraw.Draw(background)
+    end_date = max(counts)
+    active_days = sum(count > 0 for count in counts.values())
+    draw_statistics(draw, total, active_days, end_date)
+    draw_calendar(draw, counts, end_date)
+    return background
+
+
+def draw_sitting_body(draw, tail_swing):
+    draw.ellipse((13, 11, 34, 24), fill=255)
+    draw.rectangle((15, 18, 35, 24), fill=255)
+    tail = [(19, 22), (11, 23), (6, 21), (5, 18 + tail_swing)]
+    draw.line(tail, fill=255, width=4)
+
+
+def draw_legs(draw, step):
+    paw_offsets = ((-3, 0), (0, 0), (3, 0), (0, -2))
+    for hip_x, phase in ((17, 0), (21, 2), (30, 2), (34, 0)):
+        dx, dy = paw_offsets[(step + phase) % 4]
+        paw_x, paw_y = hip_x + dx, 24 + dy
+        draw.line((hip_x, 18, paw_x, paw_y), fill=255, width=3)
+        draw.line((paw_x, paw_y, paw_x + 2, paw_y), fill=255, width=2)
+
+
+def draw_walking_body(draw, step, rise, tail_swing):
+    draw.rounded_rectangle((13, 12 - rise, 36, 21 - rise), radius=4, fill=255)
+    draw_legs(draw, step)
+    tail = [(16, 16), (10, 14), (7, 8), (4 + tail_swing, 6), (2 + tail_swing, 8)]
+    draw.line(tail, fill=255, width=3)
+
+
+def draw_head(draw, x, y):
+    draw.rounded_rectangle((x, y + 3, x + 15, y + 14), radius=4, fill=255)
+    left_ear = [(x, y + 6), (x, y), (x + 3, y + 2), (x + 5, y + 5)]
+    right_ear = [(x + 10, y + 5), (x + 15, y), (x + 15, y + 6)]
+    draw.polygon(left_ear, fill=255)
+    draw.polygon(right_ear, fill=255)
+
+
+def draw_face(draw, x, y, sleeping):
+    for eye_x in (x + 4, x + 11):
+        if sleeping:
+            draw.line((eye_x - 1, y + 9, eye_x + 1, y + 9), fill=245)
         else:
-            for j,(c,s,cy) in enumerate(bands):
-                coeff=(c,s,790-c*540-s*cy+(1 if j%2 else -1)*84*t,-s,c,17+s*540-c*cy)
-                part=strip.transform(f.size,Image.Transform.AFFINE,coeff,Image.Resampling.BILINEAR)
-                f.paste(part.getchannel('R'),(0,0),part.getchannel('A'))
-        frames.append(f)
-    frames[0].save('activity.gif',save_all=True,append_images=frames[1:],loop=0,duration=80 if STYLE=='cat' else 50,optimize=True)
-if __name__=='__main__':
-    query='query($login:String!){user(login:$login){contributionsCollection{contributionCalendar{totalContributions weeks{contributionDays{date contributionCount}}}}}}'
-    body=json.dumps({'query':query,'variables':{'login':os.environ['GITHUB_REPOSITORY_OWNER']}}).encode()
-    req=urllib.request.Request('https://api.github.com/graphql',body,{'Authorization':'Bearer '+os.environ['GH_TOKEN'],'Content-Type':'application/json'})
-    with urllib.request.urlopen(req,timeout=30) as resp:
-        data=json.load(resp)
-    if data.get('errors'):
-        raise RuntimeError(data['errors'])
-    calendar=data['data']['user']['contributionsCollection']['contributionCalendar']
-    days=[day for week in calendar['weeks'] for day in week['contributionDays']]
-    counts={date.fromisoformat(day['date']):day['contributionCount'] for day in days}
-    animate(board(calendar['totalContributions'],max(counts),counts))
+            draw.rectangle((eye_x, y + 7, eye_x + 1, y + 9), fill=255)
+    draw.point((x + 8, y + 11), fill=226)
+
+
+def draw_sleep_marks(sprite, mask, progress):
+    bob = round(math.sin(progress * math.pi * 24))
+    for x, y in ((40, 8 + bob), (47, 3 + bob)):
+        points = [(x, y), (x + 3, y), (x, y + 3), (x + 3, y + 3)]
+        for layer in (sprite, mask):
+            ImageDraw.Draw(layer).line(points, fill=255)
+
+
+def cat_sprite(progress: float) -> tuple[Image.Image, Image.Image]:
+    silhouette = Image.new("L", SPRITE_SIZE)
+    draw = ImageDraw.Draw(silhouette)
+    sleeping = SLEEP_START < progress < SLEEP_END
+    tail_swing = round(2 * math.sin(12 * math.pi * progress))
+
+    if SIT_START < progress < SIT_END:
+        draw_sitting_body(draw, tail_swing)
+        head_x, head_y = 22, 10 if sleeping else 5
+    else:
+        step = round(80 * progress) % 4
+        rise = step % 2
+        draw_walking_body(draw, step, rise, tail_swing)
+        head_x, head_y = 26, 5 - rise
+
+    draw_head(draw, head_x, head_y)
+    mask = silhouette.filter(ImageFilter.MaxFilter(3))
+    sprite = Image.new("L", SPRITE_SIZE, 206)
+    sprite.paste(6, mask=silhouette)
+    draw_face(ImageDraw.Draw(sprite), head_x, head_y, sleeping)
+    if sleeping:
+        draw_sleep_marks(sprite, mask, progress)
+
+    size = tuple(side * PIXEL_SCALE for side in SPRITE_SIZE)
+    return (
+        sprite.resize(size, Image.Resampling.NEAREST),
+        mask.resize(size, Image.Resampling.NEAREST),
+    )
+
+
+def cat_position(progress: float) -> tuple[int, int]:
+    start_x, rest_x, end_x = -156, 660, 1110
+    if progress < SIT_START:
+        x = start_x + (rest_x - start_x) * (progress / SIT_START)
+    elif progress > SIT_END:
+        fraction = (progress - SIT_END) / (1 - SIT_END)
+        x = rest_x + (end_x - rest_x) * fraction
+    else:
+        x = rest_x
+
+    ground_y = 44
+    for start in JUMP_STARTS:
+        if start < progress < start + JUMP_DURATION:
+            angle = math.pi * (progress - start) / JUMP_DURATION
+            return round(x), ground_y - round(JUMP_HEIGHT * math.sin(angle))
+
+    return round(x), ground_y
+
+
+def render_frame(background: Image.Image, progress: float) -> Image.Image:
+    frame = background.copy()
+    sprite, mask = cat_sprite(progress)
+    frame.paste(sprite, cat_position(progress), mask)
+    return frame
+
+
+def save_animation(background: Image.Image, filename: str):
+    frames = (render_frame(background, i / FRAME_COUNT) for i in range(FRAME_COUNT))
+    first_frame = next(frames)
+    first_frame.save(
+        filename,
+        save_all=True,
+        append_images=frames,
+        loop=0,
+        duration=FRAME_DURATION_MS,
+        optimize=True,
+    )
+
+
+def main():
+    login = os.environ["GITHUB_REPOSITORY_OWNER"]
+    token = os.environ["GH_TOKEN"]
+    total, counts = fetch_calendar(login, token)
+    background = build_background(total, counts)
+    save_animation(background, "activity.gif")
+
+
+if __name__ == "__main__":
+    main()
